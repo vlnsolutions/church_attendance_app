@@ -2,6 +2,11 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:church_attendance_app/core/constants/app_colors.dart';
 import 'package:church_attendance_app/core/services/local_db_service.dart';
+import 'package:church_attendance_app/core/services/sync_service.dart';
+import 'package:church_attendance_app/core/utils/file_utils.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:csv/csv.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 class MemberListScreen extends StatefulWidget {
   const MemberListScreen({super.key});
@@ -69,10 +74,10 @@ class _MemberListScreenState extends State<MemberListScreen> {
           backgroundColor: AppColors.success,
           duration: const Duration(seconds: 4),
           action: SnackBarAction(
-            label: 'Open Folder',
+            label: Platform.isWindows || Platform.isMacOS || Platform.isLinux ? 'Open Folder' : 'Share File',
             textColor: Colors.white,
             onPressed: () {
-              Process.run('explorer.exe', ['/select,', path]);
+              FileUtils.openOrShareFile(path);
             },
           ),
         ),
@@ -84,6 +89,84 @@ class _MemberListScreenState extends State<MemberListScreen> {
     }
   }
 
+  Future<void> _importFromCsv() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+        dialogTitle: 'Select CSV File containing Members',
+      );
+
+      if (result == null || result.files.single.path == null) return;
+      final file = File(result.files.single.path!);
+      final csvString = await file.readAsString();
+      
+      final rows = csv.decode(csvString);
+
+      if (rows.isEmpty) {
+        throw Exception('The CSV file is empty.');
+      }
+
+      // Check if header exists and identify column indexes
+      final firstRow = rows.first.map((e) => e.toString().toLowerCase().trim()).toList();
+      int nameIdx = firstRow.indexOf('name');
+      int deptIdx = firstRow.indexOf('department');
+
+      // Fallbacks if columns are not named exactly 'name' or 'department'
+      if (nameIdx == -1) {
+        nameIdx = firstRow.indexWhere((col) => col.contains('name') || col.contains('member'));
+        if (nameIdx == -1) nameIdx = 0;
+      }
+      if (deptIdx == -1) {
+        deptIdx = firstRow.indexWhere((col) => col.contains('dept') || col.contains('ministry') || col.contains('category'));
+      }
+
+      int importCount = 0;
+      bool hasHeader = firstRow.contains('name') || firstRow.contains('department') || firstRow.contains('member name') || firstRow.contains('ministry');
+      int startRow = hasHeader ? 1 : 0;
+
+      for (int i = startRow; i < rows.length; i++) {
+        final row = rows[i];
+        if (row.length <= nameIdx) continue;
+        final name = row[nameIdx].toString().trim();
+        if (name.isEmpty) continue;
+
+        String department = 'Congregation';
+        if (deptIdx != -1 && row.length > deptIdx) {
+          final deptVal = row[deptIdx].toString().trim();
+          if (deptVal.isNotEmpty) {
+            department = deptVal;
+          }
+        }
+
+        await LocalDbService.instance.addMember(name, department);
+        importCount++;
+      }
+
+      await _loadData();
+      
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Successfully imported $importCount members!'),
+            backgroundColor: AppColors.success,
+          ),
+        );
+      }
+
+      SyncService.instance.performSync();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to import CSV: $e'),
+            backgroundColor: AppColors.error,
+          ),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -91,6 +174,12 @@ class _MemberListScreenState extends State<MemberListScreen> {
       appBar: AppBar(
         title: Text(_showVisitors ? 'First-Time Visitors' : 'Member Directory'),
         actions: [
+          if (!_showVisitors)
+            IconButton(
+              icon: const Icon(Icons.publish_rounded),
+              onPressed: _importFromCsv,
+              tooltip: 'Import Directory from CSV',
+            ),
           IconButton(
             icon: const Icon(Icons.table_view_rounded),
             onPressed: _exportDirectoryToExcel,
@@ -543,10 +632,21 @@ class _MemberListScreenState extends State<MemberListScreen> {
             
             // Column 4: Actions
             SizedBox(
-              width: 75,
+              width: 85,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
+                  if (phone.isNotEmpty) ...[
+                    IconButton(
+                      icon: const Icon(Icons.chat_bubble_outline_rounded, color: AppColors.primary, size: 18),
+                      onPressed: () => _showWelcomeMessageDialog(name, phone),
+                      tooltip: 'Send Welcome Message',
+                      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                      padding: EdgeInsets.zero,
+                      splashRadius: 18,
+                    ),
+                    const SizedBox(width: 4),
+                  ],
                   IconButton(
                     icon: const Icon(Icons.delete_outline, color: AppColors.error, size: 18),
                     onPressed: () => _confirmDelete(id, name, true),
@@ -560,6 +660,86 @@ class _MemberListScreenState extends State<MemberListScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Future<void> _showWelcomeMessageDialog(String name, String phone) async {
+    final message = "Hello $name, thank you for worshipping with us today at Victory Praise New Life Bible Church! We are so glad you came. God bless you!";
+    final encodedMessage = Uri.encodeComponent(message);
+
+    await showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.chat_bubble_outline_rounded, color: AppColors.primary),
+            SizedBox(width: 8),
+            Text('Send Welcome Message'),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Send a welcome message to $name ($phone):'),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade100,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.grey.shade300),
+              ),
+              child: Text(
+                message,
+                style: const TextStyle(fontSize: 13, fontStyle: FontStyle.italic),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton.icon(
+            icon: const Icon(Icons.sms_rounded, color: Colors.blue),
+            label: const Text('SMS'),
+            onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
+              Navigator.pop(context);
+              final uri = Uri.parse("sms:$phone?body=$encodedMessage");
+              if (await canLaunchUrl(uri)) {
+                await launchUrl(uri);
+              } else {
+                messenger.showSnackBar(
+                  const SnackBar(content: Text('Could not launch SMS app.')),
+                );
+              }
+            },
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+            ),
+            icon: const Icon(Icons.chat_rounded, color: Colors.white),
+            label: const Text('WhatsApp'),
+            onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
+              Navigator.pop(context);
+              final uri = Uri.parse("https://wa.me/$phone?text=$encodedMessage");
+              if (await canLaunchUrl(uri)) {
+                await launchUrl(uri);
+              } else {
+                messenger.showSnackBar(
+                  const SnackBar(content: Text('Could not launch WhatsApp.')),
+                );
+              }
+            },
+          ),
+        ],
       ),
     );
   }

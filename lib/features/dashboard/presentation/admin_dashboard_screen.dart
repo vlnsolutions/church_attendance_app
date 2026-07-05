@@ -5,9 +5,15 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:church_attendance_app/core/constants/app_colors.dart';
 import 'package:church_attendance_app/core/services/web_server_service.dart';
 import 'package:church_attendance_app/core/services/local_db_service.dart';
+import 'package:church_attendance_app/core/services/sync_service.dart';
+import 'package:church_attendance_app/core/services/api_service.dart';
 import 'package:church_attendance_app/features/dashboard/presentation/history_screen.dart';
 import 'package:church_attendance_app/features/dashboard/presentation/member_list_screen.dart';
+import 'package:church_attendance_app/features/dashboard/presentation/analytics_screen.dart';
+import 'package:church_attendance_app/features/dashboard/presentation/admin_lock_screen.dart';
+import 'package:church_attendance_app/core/utils/file_utils.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
@@ -21,6 +27,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   final Map<String, Map<String, dynamic>> _activeSessions = {};
   String? _selectedSessionId;
   StreamSubscription? _checkInSub;
+  bool _isLocked = false;
+  String? _storedPin;
 
   @override
   void initState() {
@@ -31,8 +39,26 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         setState(() {
           (_activeSessions[sessionId]!['attendees'] as List).insert(0, data);
         });
+        SyncService.instance.performSync();
       }
     });
+
+    _checkSecurityPin();
+
+    SyncService.instance.init().then((_) {
+      SyncService.instance.performSync();
+    });
+  }
+
+  Future<void> _checkSecurityPin() async {
+    final prefs = await SharedPreferences.getInstance();
+    final pin = prefs.getString('security_admin_pin');
+    if (pin != null && pin.isNotEmpty) {
+      setState(() {
+        _storedPin = pin;
+        _isLocked = true;
+      });
+    }
   }
 
   @override
@@ -253,6 +279,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       };
       _selectedSessionId = newId;
     });
+    SyncService.instance.performSync();
   }
 
   Future<void> _endSession(String sessionId) async {
@@ -281,7 +308,281 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         _selectedSessionId = _activeSessions.isNotEmpty ? _activeSessions.keys.first : null;
       }
     });
+    SyncService.instance.performSync();
   }
+
+  Future<void> _showSyncSettingsDialog() async {
+    final prefs = await SharedPreferences.getInstance();
+    final urlController = TextEditingController(text: prefs.getString(ApiService.keyApiBaseUrl) ?? ApiService.defaultBaseUrl);
+    final tokenController = TextEditingController(text: prefs.getString(ApiService.keyApiToken) ?? '');
+
+    if (!mounted) return;
+    await showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.cloud_sync_rounded, color: AppColors.primary),
+            SizedBox(width: 8),
+            Text('REST API Synchronization'),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Configure the connection to your central church directory database backend to upload attendance and download member listings.',
+                style: TextStyle(fontSize: 13, color: Colors.grey, height: 1.4),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: urlController,
+                decoration: const InputDecoration(
+                  labelText: 'API Base URL',
+                  hintText: 'e.g. https://api.yourchurch.org/v1',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: tokenController,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Bearer Auth Token',
+                  hintText: 'Optional secret JWT / token',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Note: Using the default example.com URL will simulate a successful mock sync for testing offline-first operations.',
+                style: TextStyle(fontSize: 11, color: Colors.grey, fontStyle: FontStyle.italic),
+              ),
+              const Divider(height: 32),
+              const Row(
+                children: [
+                  Icon(Icons.lock_outline_rounded, color: AppColors.primary, size: 20),
+                  SizedBox(width: 8),
+                  Text('Admin Screen PIN Lock', style: TextStyle(fontWeight: FontWeight.bold)),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Add an extra layer of security. If enabled, opening the admin panel will require entering a 4-digit PIN.',
+                style: TextStyle(fontSize: 11, color: Colors.grey, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _storedPin != null ? Colors.red.shade800 : AppColors.primary,
+                  foregroundColor: Colors.white,
+                ),
+                icon: Icon(_storedPin != null ? Icons.lock_open_rounded : Icons.lock_rounded),
+                label: Text(_storedPin != null ? 'Disable or Change PIN Lock' : 'Setup Admin PIN Lock'),
+                onPressed: () async {
+                  Navigator.pop(context);
+                  if (_storedPin != null) {
+                    _promptAuthToChangePin();
+                  } else {
+                    _openPinSetupFlow();
+                  }
+                },
+              ),
+              const Divider(height: 32),
+              const Row(
+                children: [
+                  Icon(Icons.storage_rounded, color: AppColors.primary, size: 20),
+                  SizedBox(width: 8),
+                  Text('Database Maintenance', style: TextStyle(fontWeight: FontWeight.bold)),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Safeguard your records. Create local SQL database backup files or restore from an existing database file.',
+                style: TextStyle(fontSize: 11, color: Colors.grey, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.download_rounded, size: 18),
+                      label: const Text('Export Backup'),
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        _exportDatabaseBackup();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.upload_rounded, size: 18),
+                      label: const Text('Import Backup'),
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        _restoreDatabase();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.teal.shade800,
+                    side: BorderSide(color: Colors.teal.shade300),
+                  ),
+                  icon: const Icon(Icons.cloud_download_rounded, size: 18),
+                  label: const Text('Restore from Cloud API'),
+                  onPressed: () async {
+                    Navigator.pop(context);
+                    _restoreFromCloudApi();
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final url = urlController.text.trim();
+              final token = tokenController.text.trim();
+              final navigator = Navigator.of(context);
+              if (url.isNotEmpty) {
+                await prefs.setString(ApiService.keyApiBaseUrl, url);
+              } else {
+                await prefs.remove(ApiService.keyApiBaseUrl);
+              }
+              if (token.isNotEmpty) {
+                await prefs.setString(ApiService.keyApiToken, token);
+              } else {
+                await prefs.remove(ApiService.keyApiToken);
+              }
+              navigator.pop();
+              SyncService.instance.performSync();
+            },
+            child: const Text('Save & Sync'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openPinSetupFlow() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AdminLockScreen(
+          isSetupMode: true,
+          onSuccess: (newPin) {
+            setState(() {
+              _storedPin = newPin;
+              _isLocked = false;
+            });
+            Navigator.pop(context); // Close setup screen
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Admin PIN Lock successfully enabled!'),
+                backgroundColor: AppColors.success,
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  void _promptAuthToChangePin() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AdminLockScreen(
+          correctPin: _storedPin,
+          onSuccess: (_) {
+            Navigator.pop(context); // Close unlock authentication screen
+            _showPinManageOptionsDialog();
+          },
+        ),
+      ),
+    );
+  }
+
+  void _showPinManageOptionsDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Manage PIN Lock'),
+        content: const Text('Would you like to change your PIN or completely disable the lock?'),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              final navigator = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.remove('security_admin_pin');
+              setState(() {
+                _storedPin = null;
+                _isLocked = false;
+              });
+              navigator.pop();
+              messenger.showSnackBar(
+                const SnackBar(
+                  content: Text('Admin PIN Lock successfully disabled.'),
+                  backgroundColor: AppColors.success,
+                ),
+              );
+            },
+            child: const Text('Disable PIN Lock', style: TextStyle(color: Colors.red)),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(context);
+              _openPinSetupFlow();
+            },
+            child: const Text('Change PIN'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _exportDatabaseBackup() async {
+    final path = await LocalDbService.instance.backupDatabase();
+    if (!mounted) return;
+
+    if (path != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Database backup file saved: $path'),
+          backgroundColor: AppColors.success,
+          duration: const Duration(seconds: 4),
+          action: SnackBarAction(
+            label: Platform.isWindows || Platform.isMacOS || Platform.isLinux ? 'Open Folder' : 'Share File',
+            textColor: Colors.white,
+            onPressed: () {
+              FileUtils.openOrShareFile(path);
+            },
+          ),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Failed to backup database.'), backgroundColor: AppColors.error),
+      );
+    }
+  }
+
+
 
   Future<void> _backupDatabase() async {
     showDialog(
@@ -309,10 +610,10 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           backgroundColor: AppColors.success,
           duration: const Duration(seconds: 5),
           action: SnackBarAction(
-            label: 'Open Folder',
+            label: Platform.isWindows || Platform.isMacOS || Platform.isLinux ? 'Open Folder' : 'Share File',
             textColor: Colors.white,
             onPressed: () {
-              Process.run('explorer.exe', ['/select,', path]);
+              FileUtils.openOrShareFile(path);
             },
           ),
         ),
@@ -404,6 +705,89 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     }
   }
 
+  Future<void> _restoreFromCloudApi() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Restore from Cloud API?'),
+        content: const Text(
+          'WARNING: This will completely replace your local church directory, sessions, and attendance history with records from the central server.\n\nMake sure you have configured the correct API Base URL and Auth Token.',
+          style: TextStyle(height: 1.5),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Download & Restore'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+    if (!mounted) return;
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(width: 20),
+            Text('Downloading & restoring database...'),
+          ],
+        ),
+      ),
+    );
+
+    final success = await SyncService.instance.restoreFromCentralDatabase();
+    if (!mounted) return;
+    Navigator.pop(context); // Dismiss progress dialog
+
+    if (success) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Database restored from central API successfully!'),
+          backgroundColor: AppColors.success,
+          duration: Duration(seconds: 4),
+        ),
+      );
+      
+      // Re-load active sessions (sessions that have null endTime)
+      final db = await LocalDbService.instance.database;
+      final active = await db.query('sessions', where: 'endTime IS NULL');
+      
+      setState(() {
+        _activeSessions.clear();
+        for (var s in active) {
+          final id = s['id'] as String;
+          _activeSessions[id] = {
+            'name': s['sessionName'] as String,
+            'attendees': <Map<String, dynamic>>[],
+          };
+        }
+        
+        _selectedSessionId = _activeSessions.isNotEmpty ? _activeSessions.keys.first : null;
+      });
+      
+      // Fetch recent attendees for active sessions
+      for (var sid in _activeSessions.keys) {
+        final attendeesList = await LocalDbService.instance.getAttendanceForSession(sid);
+        if (mounted) {
+          setState(() {
+            _activeSessions[sid]!['attendees'] = List<Map<String, dynamic>>.from(attendeesList);
+          });
+        }
+      }
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Failed to restore database from central API.'), backgroundColor: AppColors.error),
+      );
+    }
+  }
+
   Widget _buildStat(String label, String value, {bool isDark = false}) {
     return Column(
       children: [
@@ -430,6 +814,17 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_isLocked && _storedPin != null) {
+      return AdminLockScreen(
+        correctPin: _storedPin,
+        onSuccess: (pin) {
+          setState(() {
+            _isLocked = false;
+          });
+        },
+      );
+    }
+
     final selectedSession = _selectedSessionId != null ? _activeSessions[_selectedSessionId] : null;
     final List<Map<String, dynamic>> attendees = selectedSession != null
         ? List<Map<String, dynamic>>.from(selectedSession['attendees'] as List)
@@ -439,6 +834,78 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       appBar: AppBar(
         title: const Text('VPNLBC Attendance System'),
         actions: [
+          // Dynamic Sync Status Indicator
+          ValueListenableBuilder<SyncStatus>(
+            valueListenable: SyncService.instance.statusNotifier,
+            builder: (context, status, _) {
+              return ValueListenableBuilder<int>(
+                valueListenable: SyncService.instance.pendingSyncCountNotifier,
+                builder: (context, pendingCount, _) {
+                  IconData icon;
+                  Color color;
+                  String tooltip;
+
+                  switch (status) {
+                    case SyncStatus.syncing:
+                      return Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        alignment: Alignment.center,
+                        child: const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                          ),
+                        ),
+                      );
+                    case SyncStatus.success:
+                      icon = Icons.cloud_done;
+                      color = Colors.greenAccent;
+                      tooltip = 'Synced Successfully';
+                      break;
+                    case SyncStatus.error:
+                      icon = Icons.cloud_off;
+                      color = Colors.redAccent;
+                      tooltip = 'Sync Error (Tap to configure)';
+                      break;
+                    case SyncStatus.idle:
+                      if (pendingCount > 0) {
+                        icon = Icons.backup_rounded;
+                        color = Colors.amberAccent;
+                        tooltip = '$pendingCount unsynced changes. Tap to Sync.';
+                      } else {
+                        icon = Icons.cloud_queue;
+                        color = Colors.white70;
+                        tooltip = 'All changes synced';
+                      }
+                  }
+
+                  return IconButton(
+                    icon: Icon(icon, color: color),
+                    tooltip: tooltip,
+                    onPressed: () {
+                      if (status != SyncStatus.syncing) {
+                        SyncService.instance.performSync();
+                      }
+                    },
+                  );
+                },
+              );
+            },
+          ),
+          IconButton(
+            icon: const Icon(Icons.sync_lock_rounded, color: Colors.white),
+            tooltip: 'REST API Sync Settings',
+            onPressed: _showSyncSettingsDialog,
+          ),
+          const VerticalDivider(color: Colors.white24, width: 20, indent: 12, endIndent: 12),
+          TextButton.icon(
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AnalyticsScreen())),
+            icon: const Icon(Icons.bar_chart_rounded, color: Colors.white),
+            label: const Text('Analytics', style: TextStyle(color: Colors.white)),
+          ),
+          const SizedBox(width: 8),
           TextButton.icon(
             onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HistoryScreen())),
             icon: const Icon(Icons.history, color: Colors.white),
@@ -821,6 +1288,61 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                 url,
                                 style: const TextStyle(color: Colors.grey, fontSize: 11),
                               ),
+                              const SizedBox(height: 16),
+                              // Warning badge for local IP or 127.0.0.1
+                              if (serverUrl == null || !serverUrl.startsWith('https://'))
+                                Container(
+                                  margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: Colors.amber.shade50,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(color: Colors.amber.shade300),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Icon(Icons.warning_amber_rounded, color: Colors.amber.shade900, size: 18),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              serverUrl?.contains('127.0.0.1') == true
+                                                  ? 'Loopback IP (127.0.0.1) detected. Other devices cannot connect to this.'
+                                                  : 'Connecting tunnel... Devices on the same Wi-Fi can check in now.',
+                                              style: TextStyle(color: Colors.amber.shade900, fontSize: 11, fontWeight: FontWeight.bold),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              // Success badge when public tunnel is active
+                              if (serverUrl != null && serverUrl.startsWith('https://'))
+                                Container(
+                                  margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: Colors.green.shade50,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(color: Colors.green.shade300),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.public_rounded, color: Colors.green.shade800, size: 18),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          'Public URL active! Anyone can check in from any network.',
+                                          style: TextStyle(color: Colors.green.shade800, fontSize: 11, fontWeight: FontWeight.bold),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+
                             ],
                           ),
                         );

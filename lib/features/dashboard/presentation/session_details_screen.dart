@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:church_attendance_app/core/constants/app_colors.dart';
 import 'package:church_attendance_app/core/services/local_db_service.dart';
+import 'package:church_attendance_app/core/utils/file_utils.dart';
 
 class SessionDetailsScreen extends StatefulWidget {
   final Map<String, dynamic> session;
@@ -43,10 +44,10 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen> {
           backgroundColor: AppColors.success,
           duration: const Duration(seconds: 4),
           action: SnackBarAction(
-            label: 'Open Folder',
+            label: Platform.isWindows || Platform.isMacOS || Platform.isLinux ? 'Open Folder' : 'Share File',
             textColor: Colors.white,
             onPressed: () {
-              Process.run('explorer.exe', ['/select,', path]);
+              FileUtils.openOrShareFile(path);
             },
           ),
         ),

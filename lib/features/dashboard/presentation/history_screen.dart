@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:church_attendance_app/core/constants/app_colors.dart';
 import 'package:church_attendance_app/core/services/local_db_service.dart';
 import 'dart:io';
+import 'package:church_attendance_app/core/utils/file_utils.dart';
 import 'package:church_attendance_app/features/dashboard/presentation/session_details_screen.dart';
 
 class HistoryScreen extends StatefulWidget {
@@ -71,10 +72,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
           backgroundColor: AppColors.success,
           duration: const Duration(seconds: 4),
           action: SnackBarAction(
-            label: 'Open Folder',
+            label: Platform.isWindows || Platform.isMacOS || Platform.isLinux ? 'Open Folder' : 'Share File',
             textColor: Colors.white,
             onPressed: () {
-              Process.run('explorer.exe', ['/select,', path]);
+              FileUtils.openOrShareFile(path);
             },
           ),
         ),

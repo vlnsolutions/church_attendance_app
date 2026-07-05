@@ -13,20 +13,35 @@ import 'package:church_attendance_app/core/services/local_db_service.dart';
 class LocalWebServerService {
   static HttpServer? _server;
   static String? _localIp;
-  static final int _port = 8080;
+  static const int _defaultPort = 8080;
+  static int _actualPort = _defaultPort;
 
   // Stream to broadcast live check-ins to the Flutter UI
   static final StreamController<Map<String, dynamic>> checkInStream = StreamController<Map<String, dynamic>>.broadcast();
 
-  // Expose URL via ValueNotifier so UI can update when tunnel is ready
+  // Expose URL via ValueNotifier so UI can update
   static final ValueNotifier<String?> serverUrlNotifier = ValueNotifier<String?>(null);
 
   static String? get serverUrl => serverUrlNotifier.value;
 
-  static Process? _tunnelProcess;
-
   static Future<void> startServer() async {
     if (_server != null) return; // Already running
+
+    // Kill any orphaned SSH tunnels from previous debug runs
+    try {
+      if (Platform.isWindows) {
+        await Process.run('powershell', [
+          '-Command',
+          'Get-CimInstance Win32_Process -Filter "Name = \'ssh.exe\' AND (CommandLine LIKE \'%localhost.run%\' OR CommandLine LIKE \'%pinggy.io%\')" | Remove-CimInstance'
+        ]);
+      } else if (Platform.isMacOS || Platform.isLinux) {
+        await Process.run('pkill', ['-f', 'localhost.run']);
+        await Process.run('pkill', ['-f', 'pinggy.io']);
+      }
+      log('Cleaned up existing SSH tunnel processes.');
+    } catch (e) {
+      log('Error cleaning up existing SSH processes: $e');
+    }
 
     final info = NetworkInfo();
     _localIp = await info.getWifiIP();
@@ -45,8 +60,6 @@ class LocalWebServerService {
     
     _localIp ??= '127.0.0.1'; // Absolute fallback
     
-    serverUrlNotifier.value = 'http://$_localIp:$_port';
-
     final router = Router();
 
     // Serve HTML check-in page
@@ -168,11 +181,36 @@ class LocalWebServerService {
 
     final handler = Pipeline().addMiddleware(logRequests()).addHandler(router.call);
 
-    _server = await io.serve(handler, InternetAddress.anyIPv4, _port);
+    // Try starting on port 8080, fallback up to 8090 if port is taken
+    int portToTry = _defaultPort;
+    bool started = false;
+    while (!started && portToTry < _defaultPort + 10) {
+      try {
+        _server = await io.serve(handler, InternetAddress.anyIPv4, portToTry);
+        _actualPort = portToTry;
+        started = true;
+        log('Local web server running on port $_actualPort');
+      } catch (e) {
+        log('Port $portToTry in use, trying next port...');
+        portToTry++;
+      }
+    }
+
+    if (!started) {
+      log('Failed to start local web server. No available ports.');
+      return;
+    }
+
+    serverUrlNotifier.value = 'http://$_localIp:$_actualPort';
+
+    // Start SSH tunnel to expose server publicly
     _startTunnel();
   }
 
+  static Process? _tunnelProcess;
+
   static Future<void> stopServer() async {
+    _tunnelShouldRun = false;
     _tunnelProcess?.kill();
     _tunnelProcess = null;
     await _server?.close(force: true);
@@ -185,22 +223,115 @@ class LocalWebServerService {
     await startServer();
   }
 
-  static Future<void> _startTunnel() async {
-    try {
-      _tunnelProcess = await Process.start(
-        'ssh',
-        ['-o', 'StrictHostKeyChecking=no', '-R', '80:127.0.0.1:$_port', 'nokey@localhost.run']
-      );
+  /// Starts a reverse SSH tunnel via localhost.run to expose the local
+  /// web server on the public internet. When the public URL is detected,
+  /// [serverUrlNotifier] is updated so the QR code automatically uses it.
+  /// Auto-reconnects if the tunnel drops. Falls back to local IP if unavailable.
+  static bool _tunnelShouldRun = false;
 
-      _tunnelProcess!.stdout.transform(utf8.decoder).listen((data) {
-        final regex = RegExp(r'https:\/\/[a-zA-Z0-9.-]+\.lhr\.life');
+  static Future<void> _startTunnel() async {
+    _tunnelShouldRun = true;
+    _connectTunnel();
+  }
+
+  static Future<void> _ensureSshKeysExist() async {
+    if (!Platform.isWindows && !Platform.isMacOS && !Platform.isLinux) return;
+    try {
+      final homeDir = Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'];
+      if (homeDir == null) return;
+      
+      final sshDir = Directory('$homeDir/.ssh');
+      if (!await sshDir.exists()) {
+        await sshDir.create(recursive: true);
+      }
+      
+      final rsaKey = File('${sshDir.path}/id_rsa');
+      final edKey = File('${sshDir.path}/id_ed25519');
+      
+      if (!await rsaKey.exists() && !await edKey.exists()) {
+        log('No SSH keys found. Auto-generating SSH keys...');
+        final result = await Process.run('ssh-keygen', [
+          '-t', 'ed25519',
+          '-N', '',
+          '-f', '${sshDir.path}/id_ed25519',
+        ]);
+        log('ssh-keygen exited. Output: ${result.stdout}, Error: ${result.stderr}');
+      }
+    } catch (e) {
+      log('Error ensuring SSH keys exist: $e');
+    }
+  }
+
+  static Future<void> _connectTunnel() async {
+    if (!_tunnelShouldRun || _server == null) return;
+    await _ensureSshKeysExist();
+
+    final homeDir = Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'];
+    String? keyPath;
+    if (homeDir != null) {
+      final sshDir = Directory('$homeDir/.ssh');
+      final edKey = File('${sshDir.path}/id_ed25519');
+      final rsaKey = File('${sshDir.path}/id_rsa');
+      if (await edKey.exists()) {
+        keyPath = edKey.path;
+      } else if (await rsaKey.exists()) {
+        keyPath = rsaKey.path;
+      }
+    }
+
+    try {
+      final List<String> sshArgs = [
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'ServerAliveInterval=15',
+        '-o', 'ServerAliveCountMax=3',
+        '-o', 'ExitOnForwardFailure=yes',
+        '-p', '443',
+      ];
+
+      if (keyPath != null) {
+        sshArgs.addAll(['-i', keyPath]);
+        log('Using SSH identity file: $keyPath');
+      } else {
+        log('No specific SSH identity file found, using default SSH agent.');
+      }
+
+      sshArgs.addAll([
+        '-R', '80:127.0.0.1:$_actualPort',
+        'free.pinggy.io',
+      ]);
+
+      log('Starting SSH tunnel with args: $sshArgs');
+      _tunnelProcess = await Process.start('ssh', sshArgs);
+
+      void handleOutput(String data) {
+        log('SSH Tunnel Output: $data');
+        // Match both xhqbu.free.pinggy.net and layru.run.pinggy-free.link domains
+        final regex = RegExp(r'https://[a-zA-Z0-9.-]+\.(?:pinggy-free\.link|pinggy\.net)');
         final match = regex.firstMatch(data);
         if (match != null) {
-          serverUrlNotifier.value = match.group(0);
+          final publicUrl = match.group(0)!;
+          serverUrlNotifier.value = publicUrl;
+          log('Public tunnel URL active: $publicUrl');
+        }
+      }
+
+      _tunnelProcess!.stdout.transform(utf8.decoder).listen(handleOutput);
+      _tunnelProcess!.stderr.transform(utf8.decoder).listen(handleOutput);
+
+      _tunnelProcess!.exitCode.then((code) {
+        log('SSH tunnel exited with code: $code');
+        // Fall back to local IP
+        if (_server != null && _localIp != null) {
+          serverUrlNotifier.value = 'http://$_localIp:$_actualPort';
+        }
+        // Auto-reconnect after 5 seconds if server is still running
+        if (_tunnelShouldRun && _server != null) {
+          log('Reconnecting tunnel in 5 seconds...');
+          Future.delayed(const Duration(seconds: 5), _connectTunnel);
         }
       });
     } catch (e) {
-      debugPrint('Failed to start tunnel: $e');
+      debugPrint('Tunnel unavailable (expected on mobile): $e');
     }
   }
 
